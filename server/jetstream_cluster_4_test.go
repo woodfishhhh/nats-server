@@ -13520,3 +13520,196 @@ func TestJetStreamClusterConsumerAssignmentNormalizedOnApply(t *testing.T) {
 		return nil
 	})
 }
+
+func TestJetStreamClusterApplyInflightMapsRace(t *testing.T) {
+	t.Run("direct", func(t *testing.T) {
+		s := RunBasicJetStreamServer(t)
+		defer s.Shutdown()
+
+		nc, js := jsClientConnect(t, s)
+		defer nc.Close()
+
+		_, err := js.AddStream(&nats.StreamConfig{
+			Name:     "TEST",
+			Subjects: []string{"foo.>"},
+		})
+		require_NoError(t, err)
+
+		mset, err := s.globalAccount().lookupStream("TEST")
+		require_NoError(t, err)
+		sjs := s.getJetStream()
+
+		stop := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for seq := uint64(0); ; seq++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				diff := &batchStagedDiff{
+					inflight: map[string]*inflightSubjectRunningTotal{
+						"foo.bar": {bytes: 64, ops: 1},
+					},
+					inflightTransform: map[uint64]string{
+						seq: "foo.bar",
+					},
+					counter: map[string]*msgCounterRunningTotal{
+						"foo.bar": {total: big.NewInt(1), ops: 1},
+					},
+					expectedPerSubject: map[string]*batchExpectedPerSubject{
+						"foo.bar": {sseq: seq, clseq: seq},
+					},
+				}
+				mset.clMu.Lock()
+				diff.commit(mset)
+				mset.clMu.Unlock()
+
+				mset.clMu.Lock()
+				mset.inflight = nil
+				mset.inflightTransform = nil
+				mset.clusteredCounterTotal = nil
+				mset.expectedPerSubjectSequence = nil
+				mset.expectedPerSubjectInProcess = nil
+				mset.clMu.Unlock()
+			}
+		}()
+
+		ts := time.Now().UnixNano()
+		for lseq := uint64(0); lseq < 200; lseq++ {
+			esm := encodeStreamMsg("foo.raw", _EMPTY_, nil, []byte("x"), lseq, ts+int64(lseq), false)
+			require_NoError(t, sjs.applyStreamMsgOp(mset, entryOp(esm[0]), esm[1:], false, true))
+		}
+
+		close(stop)
+		wg.Wait()
+	})
+
+	t.Run("cluster", func(t *testing.T) {
+		c := createJetStreamClusterExplicit(t, "R3S", 3)
+		defer c.shutdown()
+
+		js := make([]jetstream.JetStream, len(c.servers))
+		for i, s := range c.servers {
+			nc, j := jsClientConnectNewAPI(t, s)
+			defer nc.Close()
+			js[i] = j
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+
+		type streamSpec struct {
+			name      string
+			prefix    string
+			isCounter bool
+			cfg       jetstream.StreamConfig
+		}
+		specs := []streamSpec{
+			{
+				name:   "RACE_TRANSFORM",
+				prefix: "race.raw",
+				cfg: jetstream.StreamConfig{
+					Name:     "RACE_TRANSFORM",
+					Subjects: []string{"race.raw.>"},
+					SubjectTransform: &jetstream.SubjectTransformConfig{
+						Source:      "race.raw.>",
+						Destination: "race.dst.>",
+					},
+					Replicas: 3,
+				},
+			},
+			{
+				name:   "RACE_EXPECTED",
+				prefix: "race.exp",
+				cfg: jetstream.StreamConfig{
+					Name:     "RACE_EXPECTED",
+					Subjects: []string{"race.exp.>"},
+					Replicas: 3,
+				},
+			},
+			{
+				name:      "RACE_COUNTER",
+				prefix:    "race.cnt",
+				isCounter: true,
+				cfg: jetstream.StreamConfig{
+					Name:            "RACE_COUNTER",
+					Subjects:        []string{"race.cnt.>"},
+					AllowMsgCounter: true,
+					Replicas:        3,
+				},
+			},
+		}
+
+		var wg sync.WaitGroup
+		for _, spec := range specs {
+			if _, err := js[0].CreateStream(context.Background(), spec.cfg); err != nil {
+				t.Fatalf("create stream %s: %v", spec.name, err)
+			}
+			c.waitOnStreamLeader(globalAccountName, spec.name)
+
+			for i := range js {
+				wg.Add(1)
+				go func(spec streamSpec, idx int) {
+					defer wg.Done()
+					for k := 0; ctx.Err() == nil; k++ {
+						subj := fmt.Sprintf("%s.flood.%d.%d", spec.prefix, idx, k%32)
+						if spec.isCounter {
+							m := nats.NewMsg(subj)
+							m.Header.Set(JSMessageIncr, "1")
+							_, _ = js[idx].PublishMsgAsync(m)
+						} else {
+							_, _ = js[idx].PublishAsync(subj, []byte("x"))
+						}
+						if js[idx].PublishAsyncPending() > 1000 {
+							select {
+							case <-js[idx].PublishAsyncComplete():
+							case <-ctx.Done():
+							case <-time.After(500 * time.Millisecond):
+							}
+						}
+					}
+				}(spec, i)
+			}
+
+			wg.Add(1)
+			go func(spec streamSpec) {
+				defer wg.Done()
+				for k := 0; ctx.Err() == nil; k++ {
+					if sl := c.streamLeader(globalAccountName, spec.name); sl != nil {
+						_ = sl.JetStreamStepdownStream(globalAccountName, spec.name)
+					}
+					leader := -1
+					for deadline := time.Now().Add(2 * time.Second); leader < 0 && time.Now().Before(deadline) && ctx.Err() == nil; {
+						for i, s := range c.servers {
+							if s.JetStreamIsStreamLeader(globalAccountName, spec.name) {
+								leader = i
+								break
+							}
+						}
+						time.Sleep(5 * time.Millisecond)
+					}
+					if leader < 0 {
+						continue
+					}
+					time.Sleep(15 * time.Millisecond)
+					for j := range 4 {
+						subj := fmt.Sprintf("%s.fresh.%d.%d", spec.prefix, k, j)
+						if spec.isCounter {
+							m := nats.NewMsg(subj)
+							m.Header.Set(JSMessageIncr, "1")
+							_, _ = js[leader].PublishMsgAsync(m)
+						} else {
+							_, _ = js[leader].PublishAsync(subj, nil, jetstream.WithExpectLastSequencePerSubject(0))
+						}
+					}
+					time.Sleep(25 * time.Millisecond)
+				}
+			}(spec)
+		}
+		wg.Wait()
+	})
+}
